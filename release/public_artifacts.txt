@@ -67,6 +67,7 @@ both backtester/risk/position_limit.py
 both backtester/risk/pre_trade.py
 both backtester/risk/risk_parity.py
 both backtester/risk/vol_target.py
+both backtester/public_data.py
 both backtester/sample_data.py
 both backtester/sdk/__init__.py
 both backtester/sdk/client.py

@@ -208,8 +208,19 @@ def _env_int(name: str, default: int) -> int:
 
 class Backtester(SDKClientMixin, ReportingMixin):
     """
-    Strategy backtester: fetches market data (QuantJourney API, yfinance, or a
-    bundled sample dataset) and runs user-defined strategy logic locally.
+    Strategy backtester: fetches market data (QuantJourney API, a bundled sample
+    dataset, or local public data) and runs user-defined strategy logic locally.
+
+    Data sources (``source=``):
+
+    * ``"yfinance"`` (default) and other provider names — prepared by the hosted
+      QuantJourney API; needs ``api_key`` or ``email`` + ``password``.
+    * ``"sample"`` — deterministic synthetic bars, no network, no credentials.
+    * ``"public"`` — Yahoo Finance downloaded locally via the optional
+      ``yfinance`` package and cached as CSV under ``data_dir``
+      (default ``./data/public``); no credentials.
+    * ``"csv"`` — offline OHLCV CSV files in ``data_dir``; no credentials.
+      See :mod:`backtester.public_data` for the file layout.
 
     Write a strategy by subclassing and implementing the hooks:
 
@@ -265,6 +276,7 @@ class Backtester(SDKClientMixin, ReportingMixin):
         # ── Provider ──
         source: str = "yfinance",
         granularity: str = "1d",
+        data_dir: str | os.PathLike[str] | None = None,
         # ── Strategy Config ──
         strategy_name: str = "cloud_strategy",
         strategy_type: str = "Long-Short",
@@ -394,6 +406,7 @@ class Backtester(SDKClientMixin, ReportingMixin):
 
         # ── Provider ──
         self._source = source
+        self._data_dir = data_dir
         self._granularity = _normalize_granularity(granularity)
         self._persist = persist
         self._dedupe = dedupe
@@ -661,6 +674,49 @@ class Backtester(SDKClientMixin, ReportingMixin):
                 _sectors=getattr(self, "_sector_map", {}),
             )
         return self._universe
+
+    # ─────────────────────────────────────────────────────────────────
+    # Local public data — credential-free alternative to /bt/prepare
+    # ─────────────────────────────────────────────────────────────────
+
+    async def _fetch_market_data(self) -> None:
+        """Load local public/CSV data when selected; otherwise defer to the API.
+
+        Bundled sample data keeps precedence, then ``QJ_LOCAL_DATA`` /
+        ``source="public"`` / ``source="csv"`` (see :mod:`backtester.public_data`),
+        then the hosted ``/bt/prepare`` call.
+        """
+        from backtester.public_data import build_local_bt_payload, resolve_local_data_config
+
+        sample_requested = self._source == "sample" or _env_flag("QJ_SAMPLE_DATA", False)
+        local_config = (
+            None if sample_requested else resolve_local_data_config(self._source, self._data_dir)
+        )
+        if local_config is None:
+            await super()._fetch_market_data()
+            return
+
+        payload = build_local_bt_payload(
+            instruments=self.instruments,
+            start=self.backtest_period.start,
+            end=self.backtest_period.end,
+            granularity=self._granularity,
+            config=local_config,
+            initial_nav=100.0,
+        )
+        self._api_response = payload
+        summary = payload["summary"]
+        provenance = payload["provenance"]
+        self._source = str(summary["source"])
+        self.session_id = payload["session_id"]
+        self.dataset_id = payload["dataset_id"]
+        self._validate_data_completeness_response()
+        logger.info(
+            f"[Backtester] Local data loaded ({provenance['provider']}, "
+            f"{provenance['prices']} prices, dir={provenance['data_dir']}): "
+            f"instruments={summary.get('instruments')}, dates={summary.get('dates')}, "
+            f"{summary.get('start')}..{summary.get('end')}"
+        )
 
     # ─────────────────────────────────────────────────────────────────
     # Data Processing — reconstruct PortfolioData from API response

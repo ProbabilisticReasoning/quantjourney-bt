@@ -200,6 +200,11 @@ class SDKClientMixin:
         """
         Fetch market data from /bt/prepare API via the SDK client.
         Auto token refresh on 401 is handled by the SDK.
+
+        Credential-free alternatives short-circuit the API call: bundled
+        sample data (``source="sample"`` / ``QJ_SAMPLE_DATA=1``) here, and
+        local public/CSV data in ``Backtester._fetch_market_data`` (see
+        :mod:`backtester.public_data`).
         """
         if self._source == "sample" or os.getenv("QJ_SAMPLE_DATA", "").strip().lower() in {
             "1",

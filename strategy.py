@@ -122,6 +122,10 @@ def check_strategy(path: Path) -> int:
     return 0
 
 
+def uses_local_data(args: argparse.Namespace) -> bool:
+    return bool(args.sample_data or args.public_data or args.data_dir)
+
+
 def credentials_are_ready(*, sample_data: bool, check_only: bool) -> bool:
     if sample_data or check_only:
         return True
@@ -130,13 +134,26 @@ def credentials_are_ready(*, sample_data: bool, check_only: bool) -> bool:
     if os.environ.get("QJ_EMAIL") and os.environ.get("QJ_PASSWORD"):
         return True
     print("Error: No credentials set. Add QJ_API_KEY to .env or the environment.", file=sys.stderr)
-    print("For a credential-free demo, add --sample-data.", file=sys.stderr)
+    print("For a credential-free run, add --public-data (Yahoo Finance) or", file=sys.stderr)
+    print("--data-dir DIR (your own CSV files), or --sample-data for a demo.", file=sys.stderr)
     return False
 
 
 def apply_run_options(args: argparse.Namespace) -> None:
     if args.sample_data:
         os.environ["QJ_SAMPLE_DATA"] = "1"
+    if args.public_data:
+        os.environ["QJ_LOCAL_DATA"] = "yfinance"
+    elif args.data_dir:
+        os.environ["QJ_LOCAL_DATA"] = "csv"
+    if args.data_dir:
+        os.environ["QJ_DATA_DIR"] = str(Path(args.data_dir).expanduser().resolve())
+    elif args.public_data:
+        os.environ.setdefault("QJ_DATA_DIR", str(ROOT / "data" / "public"))
+    if args.refresh_data:
+        os.environ["QJ_DATA_REFRESH"] = "1"
+    if args.raw_prices:
+        os.environ["QJ_DATA_ADJUST"] = "0"
     if args.quiet:
         os.environ.setdefault("QJ_QUIET", "1")
         os.environ.setdefault("QJ_LOG_LEVEL", "ERROR")
@@ -170,7 +187,7 @@ def run_strategy(
     output: TextIO | None = None,
 ) -> int:
     apply_run_options(args)
-    if not credentials_are_ready(sample_data=args.sample_data, check_only=args.check):
+    if not credentials_are_ready(sample_data=uses_local_data(args), check_only=args.check):
         return 1
     if args.check:
         if output is None:
@@ -186,6 +203,13 @@ def run_strategy(
     print(f"Theme: {os.environ.get('QJ_PLOT_THEME', 'strategy default')}", file=destination)
     if args.sample_data:
         print("Data: deterministic sample data", file=destination)
+    elif args.public_data:
+        print(
+            f"Data: Yahoo Finance via yfinance (cache: {os.environ['QJ_DATA_DIR']})",
+            file=destination,
+        )
+    elif args.data_dir:
+        print(f"Data: local CSV files in {os.environ['QJ_DATA_DIR']}", file=destination)
     print(f"Plot DPI: {os.environ.get('QJ_PLOT_DPI', '300')}", file=destination)
     print(f"Log Level: {os.environ.get('QJ_LOG_LEVEL', 'INFO')}", file=destination)
     print(f"Output: {os.environ.get('QJ_OUTPUT_DIR', './reports')}", file=destination)
@@ -206,7 +230,7 @@ def run_strategy(
 
 
 def run_all(args: argparse.Namespace) -> int:
-    if not credentials_are_ready(sample_data=args.sample_data, check_only=args.check):
+    if not credentials_are_ready(sample_data=uses_local_data(args), check_only=args.check):
         return 1
 
     output_root = Path(args.output or os.environ.get("QJ_OUTPUT_DIR", "./reports"))
@@ -254,6 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
   strategy.py example_weights_01_sma_daily --sample-data
+  strategy.py example_weights_01_sma_daily --public-data
+  strategy.py example_weights_01_sma_daily --data-dir ./data/public
   strategy.py --all --output ./reports
   strategy.py --all --check""",
     )
@@ -262,6 +288,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-l", "--list", action="store_true", help="list available strategies")
     parser.add_argument("--check", action="store_true", help="import without running a backtest")
     parser.add_argument("--sample-data", action="store_true", help="use bundled sample data")
+    parser.add_argument(
+        "--public-data",
+        action="store_true",
+        help="download Yahoo Finance data locally (no API key) and cache it as CSV",
+    )
+    parser.add_argument(
+        "--data-dir",
+        metavar="DIR",
+        help="offline OHLCV CSV directory; with --public-data, the cache directory "
+        "(default ./data/public)",
+    )
+    parser.add_argument(
+        "--refresh-data", action="store_true", help="re-download cached public data"
+    )
+    parser.add_argument(
+        "--raw-prices",
+        action="store_true",
+        help="keep raw OHLC instead of dividend/split-adjusted prices",
+    )
     parser.add_argument("-q", "--quiet", action="store_true", help="show only the final summary")
     parser.add_argument("--no-reports", action="store_true", help="skip report generation")
     parser.add_argument("-o", "--output", help="output root for reports")
@@ -280,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
     selected_modes = int(bool(args.strategy)) + int(args.all) + int(args.list)
     if selected_modes != 1:
         parser.error("choose exactly one strategy name, --all, or --list")
+    if args.sample_data and (args.public_data or args.data_dir):
+        parser.error("--sample-data cannot be combined with --public-data or --data-dir")
     if args.list:
         return list_strategies()
     if not runtime_is_ready():

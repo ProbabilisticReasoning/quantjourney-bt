@@ -51,6 +51,19 @@ Open the local report from PowerShell:
 Start-Process .\reports\ExampleWeights01_DailySMATrend\dashboard.html
 ```
 
+## Use public market data without an API key
+
+Download each strategy's instruments from Yahoo Finance (cached as CSV under
+`.\data\public`), or replay your own CSV folder offline:
+
+```powershell
+.\strategy.bat example_weights_01_sma_daily --public-data --output .\reports
+.\strategy.bat example_weights_13_pairs_ratio_zscore --data-dir C:\market-data
+```
+
+See [Test Against Public Data](README.md#test-against-public-data-without-an-api-key)
+for the CSV layout and options.
+
 ## Use real market data
 
 Create `.env` in the repository root. It is ignored by Git:

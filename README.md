@@ -185,6 +185,70 @@ install checks, report generation, and reading the engine flow without creating
 an account. For real market data, set QuantJourney API credentials and run the
 same strategy without `--sample-data`.
 
+## Test Against Public Data Without an API Key
+
+Every example strategy can also run on real public market data with no
+QuantJourney account. Install the `data` extra (it adds `yfinance`), then add
+`--public-data`:
+
+```bash
+python -m pip install -e ".[dev,data]"
+./strategy.sh example_weights_01_sma_daily --public-data --output /tmp/qj-public
+./strategy.sh --all --public-data --no-reports --quiet
+```
+
+The strategy's own instruments and date range are downloaded from Yahoo
+Finance on your machine and cached as one CSV per symbol under
+`./data/public/<interval>/` (git-ignored). Later runs reuse the cache, so
+results are repeatable and work offline; add `--refresh-data` to download
+again. Prices are dividend- and split-adjusted by default (Yahoo's
+`Adj Close / Close` factor is applied to open, high, low and close, so fills
+and signals see the same total-return series); add `--raw-prices` to keep raw
+OHLC.
+
+To run fully offline on your own or vendor data, point `--data-dir` at a
+directory of CSV files:
+
+```bash
+./strategy.sh example_weights_13_pairs_ratio_zscore --data-dir ~/market-data
+```
+
+```text
+~/market-data/
+  KO.csv              daily bars may sit at the top level
+  PEP.csv
+  1h/SPY.csv          intraday bars go in a folder named after the interval
+```
+
+Each file needs a `Date` (or `Datetime`) column and `Open`, `High`, `Low`,
+`Close`, `Volume`; `Adj Close` is optional. Timestamps with UTC offsets are
+converted to UTC. A cache written by `--public-data` is itself a valid
+`--data-dir`, so you can download once and copy the folder to another machine.
+Files at the top level are only used for daily (`1d`) strategies, so an
+intraday strategy never silently runs on daily bars.
+
+In Python, pick the same providers with `source=`:
+
+```python
+bt = MyStrategy(
+    instruments=["SPY", "TLT"],
+    backtest_period={"start": "2010-01-01", "end": "2025-01-01"},
+    source="public",              # Yahoo Finance + local cache, or "csv"
+    data_dir="./data/public",     # cache / CSV directory (default ./data/public)
+)
+```
+
+Environment equivalents: `QJ_LOCAL_DATA=yfinance|csv`, `QJ_DATA_DIR`,
+`QJ_DATA_REFRESH=1`, `QJ_DATA_ADJUST=0`. `QJ_LOCAL_DATA` overrides a
+strategy's `source=`, which is how the launcher switches existing examples.
+
+Limits of public data: Yahoo keeps only recent intraday history (about 7 days
+of 1-minute bars and about 60 days of 5-30 minute bars), so the intraday
+examples need recent dates or your own CSV files. Yahoo's FX and continuous
+futures series are research proxies, as described for W23-W25 below. If some
+symbols are unavailable the run stops, unless the strategy sets
+`allow_partial_data=True`.
+
 ## qj-bt Data Catalog
 
 Open the optional keyboard-driven browser in an interactive terminal:
@@ -300,6 +364,13 @@ Run repository checks:
 
 ```bash
 pytest -q
+```
+
+Run against public Yahoo Finance data without credentials (see
+[Test Against Public Data](#test-against-public-data-without-an-api-key)):
+
+```bash
+./strategy.sh example_weights_01_sma_daily --public-data
 ```
 
 Run a real backtest after setting credentials:

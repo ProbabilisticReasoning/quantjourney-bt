@@ -16,6 +16,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
+from backtester.public_data import LocalDataError
 from backtester.sdk.client import BacktesterAccessError, PrepareValidationError
 
 _FIELD_LABELS = {
@@ -159,6 +160,35 @@ def render_backtester_access_error(
         )
 
 
+def render_local_data_error(
+    error: LocalDataError,
+    *,
+    console: Console | None = None,
+) -> None:
+    """Render a local public/CSV data failure without a Python traceback."""
+
+    output = console or Console(
+        stderr=True,
+        highlight=False,
+        force_terminal=True if _enabled("QJ_FORCE_COLOR") else None,
+    )
+    body = Text()
+    body.append(error.summary)
+    if error.hint:
+        body.append("\n\nSuggested fix: ", style="bold")
+        body.append(error.hint)
+    body.append("\n\nNo trades were executed and no report was created.", style="dim")
+    output.print(
+        Panel(
+            body,
+            title=Text(" Market data unavailable ", style="bold yellow"),
+            border_style="yellow",
+            expand=False,
+            padding=(1, 2),
+        )
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) != 1:
@@ -174,6 +204,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except PrepareValidationError as error:
         render_prepare_validation_error(error)
+        return 2
+    except LocalDataError as error:
+        if os.getenv("QJ_LOG_LEVEL", "").strip().upper() == "DEBUG":
+            raise
+        render_local_data_error(error)
         return 2
     return 0
 
