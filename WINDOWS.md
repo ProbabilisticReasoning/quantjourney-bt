@@ -64,6 +64,14 @@ Download each strategy's instruments from Yahoo Finance (cached as CSV under
 See [Test Against Public Data](README.md#test-against-public-data-without-an-api-key)
 for the CSV layout and options.
 
+Print what each rule says today, or rank the latest signals across all
+examples (see [Scan for Current Signals](README.md#scan-for-current-signals)):
+
+```powershell
+.\strategy.bat example_weights_01_sma_daily --public-data --signals
+.\strategy.bat --scan --public-data
+```
+
 ## Use real market data
 
 Create `.env` in the repository root. It is ignored by Git:

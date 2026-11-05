@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from backtester.portfolio.instr_data import InstrumentData
     from backtester.portfolio.portf_data import PortfolioData
     from backtester.portfolio.weight_cost import WeightCostBreakdown
+    from backtester.signals import SignalSnapshot
     from backtester.universe import Universe
 
 # ---------------------------------------------------------------------------
@@ -199,6 +200,50 @@ def _env_int(name: str, default: int) -> int:
     except ValueError:
         logger.warning(f"[Backtester] Invalid {name}={raw!r}; using {default}")
         return default
+
+
+def _resolve_as_of(raw: str) -> pd.Timestamp:
+    """Parse an as-of date: ``YYYY-MM-DD`` or ``today`` (the current UTC date)."""
+    value = raw.strip()
+    if value.lower() in {"today", "now", "latest"}:
+        return pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+    try:
+        stamp = pd.Timestamp(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"QJ_PERIOD_END must be YYYY-MM-DD or 'today', got {raw!r}") from exc
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_convert("UTC").tz_localize(None)
+    return stamp.normalize()
+
+
+def _period_with_as_of(start: str, end: str, granularity: str) -> tuple[str, str]:
+    """Apply the ``QJ_PERIOD_END`` as-of override to a backtest period.
+
+    Daily and slower strategies keep their start, so indicators keep their
+    warm-up history. Intraday strategies shift the whole window, because
+    public intraday history only reaches back a few weeks.
+    """
+    raw = os.environ.get("QJ_PERIOD_END", "").strip()
+    if not raw:
+        return start, end
+    from backtester.public_data import is_intraday
+
+    new_end = _resolve_as_of(raw)
+    old_start = pd.Timestamp(start)
+    new_start = old_start
+    if is_intraday(granularity):
+        new_start = new_end - (pd.Timestamp(end) - old_start)
+    if new_end <= new_start:
+        raise ValueError(
+            f"QJ_PERIOD_END={raw!r} ends on {new_end.date()}, before the backtest start "
+            f"{new_start.date()}"
+        )
+    period = (new_start.date().isoformat(), new_end.date().isoformat())
+    logger.info(
+        f"[Backtester] As-of override QJ_PERIOD_END={raw}: period {start}..{end} "
+        f"-> {period[0]}..{period[1]}"
+    )
+    return period
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -424,10 +469,10 @@ class Backtester(SDKClientMixin, ReportingMixin):
             )
         if "start" not in backtest_period or "end" not in backtest_period:
             raise ValueError("backtest_period must contain both 'start' and 'end' keys")
-        self.backtest_period = BacktestPeriod(
-            start=backtest_period["start"],
-            end=backtest_period["end"],
+        period_start, period_end = _period_with_as_of(
+            backtest_period["start"], backtest_period["end"], self._granularity
         )
+        self.backtest_period = BacktestPeriod(start=period_start, end=period_end)
         # target_volatility / max_position_size default to None so an EXPLICIT
         # user setting is distinguishable from the report-metadata defaults.
         self.target_volatility = 0.15 if target_volatility is None else float(target_volatility)
@@ -2403,3 +2448,46 @@ class Backtester(SDKClientMixin, ReportingMixin):
             f"total={self._timings.get('total_seconds', 0.0):.2f}s"
         )
         logger.info(f"═══ Cloud Strategy {self.strategy_name} completed ═══")
+        if _env_flag("QJ_SIGNALS", False):
+            self._emit_signal_snapshot()
+
+    # ─────────────────────────────────────────────────────────────────
+    # Current signals — what the rule says on the latest bar
+    # ─────────────────────────────────────────────────────────────────
+
+    def signal_snapshot(
+        self, *, fresh_bars: int | None = None, min_change: float | None = None
+    ) -> "SignalSnapshot":
+        """Latest-bar signals for this run (call after ``run_strategy()``).
+
+        Weights mode reports each instrument's target stance and the action
+        that started it; orders mode reports held positions and the working
+        orders left for the next session. See :mod:`backtester.signals`.
+        """
+        from backtester.signals import build_signal_snapshot
+
+        return build_signal_snapshot(self, fresh_bars=fresh_bars, min_change=min_change)
+
+    def _emit_signal_snapshot(self) -> None:
+        """Print the snapshot and save it as JSON (``QJ_SIGNALS=1``)."""
+        from pathlib import Path
+
+        from backtester.signals import render_signal_snapshot, snapshot_filename
+
+        if self.portfolio_data is None:
+            return
+        try:
+            snapshot = self.signal_snapshot()
+        except Exception as exc:
+            logger.warning(f"[Signals] Snapshot skipped for {self.strategy_name}: {exc}")
+            if self._strict_reporting:
+                raise
+            return
+        render_signal_snapshot(snapshot)
+        signals_dir = os.environ.get("QJ_SIGNALS_DIR", "").strip()
+        if signals_dir:
+            path = Path(signals_dir) / snapshot_filename(self.strategy_name)
+        else:
+            path = Path(self._reports_directory) / self.strategy_name / "signals.json"
+        saved = snapshot.write_json(path)
+        logger.info(f"[Signals] Snapshot saved to {saved}")

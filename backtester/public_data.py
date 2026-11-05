@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import re
+import warnings
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -50,6 +51,10 @@ except Exception:  # pragma: no cover - logger import is best effort
     logger = logging.getLogger("backtester")
 
 DEFAULT_DATA_DIR = Path("data") / "public"
+DEFAULT_MAX_AGE_MINUTES = 60.0
+# Bump when the cache layout or timestamp convention changes; older caches are
+# re-downloaded instead of being trusted.
+CACHE_FORMAT = 2
 YFINANCE_PROVIDER = "yfinance"
 CSV_PROVIDER = "csv"
 
@@ -113,6 +118,19 @@ class LocalDataConfig:
     data_dir: Path
     refresh: bool = False
     adjust: bool = True
+    max_age_minutes: float = DEFAULT_MAX_AGE_MINUTES
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(f"[public-data] Invalid {name}={raw!r}; using {default}")
+        return default
+    return max(value, 0.0)
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -155,6 +173,7 @@ def resolve_local_data_config(
         data_dir=Path(directory).expanduser(),
         refresh=_env_flag("QJ_DATA_REFRESH", False),
         adjust=_env_flag("QJ_DATA_ADJUST", True),
+        max_age_minutes=_env_float("QJ_DATA_MAX_AGE", DEFAULT_MAX_AGE_MINUTES),
     )
 
 
@@ -174,20 +193,54 @@ def _canonical_column(name: object) -> str:
     return _COLUMN_ALIASES.get(key, key)
 
 
+def is_intraday(interval: str) -> bool:
+    """True for minute/hour bars, False for daily, weekly and monthly bars."""
+    return interval in _INTRADAY
+
+
 def _to_utc_index(values: Iterable[Any]) -> pd.DatetimeIndex:
     index = pd.DatetimeIndex(pd.to_datetime(list(values), utc=True))
     return index.rename("date")
 
 
-def normalize_ohlcv(frame: pd.DataFrame) -> pd.DataFrame:
+def _to_daily_index(values: Iterable[Any]) -> pd.DatetimeIndex:
+    """Calendar dates at 00:00 UTC, taken from each timestamp's own wall clock.
+
+    Yahoo stamps a daily bar at midnight *exchange* time (``2024-07-01
+    00:00+01:00`` for EURUSD=X in summer). Converting that instant to UTC would
+    move the bar to the previous day, so daily bars keep their local date.
+    """
+    if isinstance(values, pd.DatetimeIndex):
+        index = values
+    else:
+        items = list(values)
+        try:
+            with warnings.catch_warnings():
+                # pandas 2 warns (pandas 3 raises) on mixed UTC offsets, e.g. a
+                # file spanning a daylight-saving change; parse those one by one.
+                warnings.simplefilter("error", FutureWarning)
+                index = pd.DatetimeIndex(pd.to_datetime(items))
+        except (FutureWarning, ValueError, TypeError):
+            parsed = [pd.Timestamp(item) for item in items]
+            index = pd.DatetimeIndex(
+                [ts.tz_localize(None) if ts.tzinfo is not None else ts for ts in parsed]
+            )
+    if index.tz is not None:
+        index = index.tz_localize(None)
+    return index.normalize().tz_localize("UTC").rename("date")
+
+
+def normalize_ohlcv(frame: pd.DataFrame, *, intraday: bool = False) -> pd.DataFrame:
     """Normalise a provider/CSV frame to the engine's OHLCV layout.
 
     Accepts Yahoo-style headers (``Open``, ``Adj Close``) or snake_case, a date
     column or a ``DatetimeIndex``, and naive or tz-aware timestamps. Returns
-    float columns :data:`OHLCV_FIELDS` on a sorted, de-duplicated UTC index.
-    Missing ``adj_close`` falls back to ``close``; a missing volume becomes 0;
-    missing open/high/low fall back to close.
+    float columns :data:`OHLCV_FIELDS` on a sorted, de-duplicated UTC index:
+    true UTC instants for ``intraday`` bars, otherwise each bar's local
+    calendar date at 00:00 UTC. Missing ``adj_close`` falls back to ``close``;
+    a missing volume becomes 0; missing open/high/low fall back to close.
     """
+    to_index = _to_utc_index if intraday else _to_daily_index
     if frame is None or frame.empty:
         return pd.DataFrame(columns=list(OHLCV_FIELDS), index=_to_utc_index([]))
 
@@ -198,9 +251,9 @@ def normalize_ohlcv(frame: pd.DataFrame) -> pd.DataFrame:
     df = df.loc[:, ~pd.Index(df.columns).duplicated()]
 
     if "date" in df.columns:
-        df.index = _to_utc_index(df.pop("date"))
+        df.index = to_index(df.pop("date"))
     else:
-        df.index = _to_utc_index(df.index)
+        df.index = to_index(df.index)
 
     if "close" not in df.columns:
         if "adj_close" not in df.columns:
@@ -219,22 +272,27 @@ def normalize_ohlcv(frame: pd.DataFrame) -> pd.DataFrame:
     return out.dropna(subset=["close"])
 
 
-def read_ohlcv_csv(path: str | os.PathLike[str]) -> pd.DataFrame:
+def read_ohlcv_csv(path: str | os.PathLike[str], *, intraday: bool = False) -> pd.DataFrame:
     """Read one symbol's OHLCV CSV file and normalise it."""
     raw = pd.read_csv(path)
     if not raw.empty and "date" not in {_canonical_column(col) for col in raw.columns}:
         # Unnamed first column (e.g. a pandas index written without a label).
         raw = raw.rename(columns={raw.columns[0]: "date"})
-    return normalize_ohlcv(raw)
+    return normalize_ohlcv(raw, intraday=intraday)
 
 
-def write_ohlcv_csv(frame: pd.DataFrame, path: str | os.PathLike[str]) -> None:
-    """Write a normalised OHLCV frame as CSV (ISO-8601 UTC timestamps)."""
+def write_ohlcv_csv(
+    frame: pd.DataFrame, path: str | os.PathLike[str], *, intraday: bool = False
+) -> None:
+    """Write a normalised OHLCV frame as CSV.
+
+    Daily bars are written as plain dates; intraday bars as ISO-8601 UTC.
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     out = frame[list(OHLCV_FIELDS)].copy()
     out.index = pd.DatetimeIndex(out.index).tz_convert("UTC").rename("date")
-    out.to_csv(target, date_format="%Y-%m-%dT%H:%M:%SZ")
+    out.to_csv(target, date_format="%Y-%m-%dT%H:%M:%SZ" if intraday else "%Y-%m-%d")
 
 
 def adjust_ohlc(frame: pd.DataFrame) -> pd.DataFrame:
@@ -271,7 +329,7 @@ def _window(start: str, end: str) -> tuple[pd.Timestamp, pd.Timestamp]:
 
 def _slice(frame: pd.DataFrame, first: pd.Timestamp, last: pd.Timestamp) -> pd.DataFrame:
     # The end date is inclusive: keep every bar stamped on that calendar day.
-    return frame[(frame.index >= first) & (frame.index < last + pd.Timedelta(days=1))]
+    return frame[(frame.index >= first) & (frame.index < last + pd.Timedelta(1, unit="D"))]
 
 
 def yfinance_download(
@@ -290,13 +348,13 @@ def yfinance_download(
     history = yf.Ticker(symbol).history(
         start=first.strftime("%Y-%m-%d"),
         # Yahoo treats ``end`` as exclusive; ask for the day after.
-        end=(last + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+        end=(last + pd.Timedelta(1, unit="D")).strftime("%Y-%m-%d"),
         interval=interval,
         auto_adjust=False,
         actions=False,
         raise_errors=False,
     )
-    return normalize_ohlcv(history)
+    return normalize_ohlcv(history, intraday=is_intraday(interval))
 
 
 def _meta_path(csv_path: Path) -> Path:
@@ -311,12 +369,35 @@ def _read_meta(csv_path: Path) -> dict[str, Any]:
     return meta if isinstance(meta, dict) else {}
 
 
-def _cache_covers(meta: dict[str, Any], first: pd.Timestamp, last: pd.Timestamp) -> bool:
+def _cache_covers(
+    meta: dict[str, Any],
+    first: pd.Timestamp,
+    last: pd.Timestamp,
+    *,
+    max_age_minutes: float,
+    now: pd.Timestamp | None = None,
+) -> bool:
+    """Whether a cache entry can serve ``first..last`` without a download.
+
+    The cached range must cover the request. If every requested day had ended
+    before the download, the cache is final; otherwise (a window ending today)
+    it is fresh only for ``max_age_minutes``, so new bars are picked up.
+    """
+    if meta.get("format") != CACHE_FORMAT:
+        return False
     try:
         cached_first, cached_last = _window(str(meta["start"]), str(meta["end"]))
+        downloaded_at = pd.Timestamp(str(meta["downloaded_at"]))
     except (KeyError, ValueError):
         return False
-    return cached_first <= first and cached_last >= last
+    if cached_first > first or cached_last < last:
+        return False
+    if downloaded_at.tzinfo is None:
+        downloaded_at = downloaded_at.tz_localize("UTC")
+    if downloaded_at >= last + pd.Timedelta(1, unit="D"):
+        return True
+    current = now if now is not None else pd.Timestamp.now(tz="UTC")
+    return bool(current - downloaded_at <= pd.Timedelta(max_age_minutes, unit="min"))
 
 
 def _load_yfinance_symbol(
@@ -327,11 +408,18 @@ def _load_yfinance_symbol(
     config: LocalDataConfig,
     downloader: Downloader,
 ) -> pd.DataFrame | None:
+    intraday = is_intraday(interval)
     cache_path = config.data_dir / interval / symbol_filename(symbol)
     meta = _read_meta(cache_path)
-    if cache_path.is_file() and not config.refresh and _cache_covers(meta, first, last):
+    if meta.get("format") != CACHE_FORMAT:
+        meta = {}
+    if (
+        cache_path.is_file()
+        and not config.refresh
+        and _cache_covers(meta, first, last, max_age_minutes=config.max_age_minutes)
+    ):
         logger.debug(f"[public-data] {symbol}: using cache {cache_path}")
-        return read_ohlcv_csv(cache_path)
+        return read_ohlcv_csv(cache_path, intraday=intraday)
 
     fetch_first, fetch_last = first, last
     if cache_path.is_file() and not config.refresh and meta:
@@ -356,17 +444,18 @@ def _load_yfinance_symbol(
     if frame is None or frame.empty:
         if cache_path.is_file():
             logger.warning(f"[public-data] {symbol}: no new data; using stale cache {cache_path}")
-            return read_ohlcv_csv(cache_path)
+            return read_ohlcv_csv(cache_path, intraday=intraday)
         hint = ""
         if interval in _INTRADAY:
             hint = " (Yahoo serves only recent intraday history: ~7 days for 1m, ~60 for 5m-30m)"
         logger.warning(f"[public-data] {symbol}: Yahoo Finance returned no data{hint}")
         return None
 
-    write_ohlcv_csv(frame, cache_path)
+    write_ohlcv_csv(frame, cache_path, intraday=intraday)
     _meta_path(cache_path).write_text(
         json.dumps(
             {
+                "format": CACHE_FORMAT,
                 "symbol": symbol,
                 "provider": YFINANCE_PROVIDER,
                 "interval": interval,
@@ -436,7 +525,7 @@ def load_local_ohlcv(
                 )
                 frame = None
             else:
-                frame = read_ohlcv_csv(path)
+                frame = read_ohlcv_csv(path, intraday=is_intraday(granularity))
 
         if frame is not None:
             frame = _slice(frame, first, last)

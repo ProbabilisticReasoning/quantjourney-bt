@@ -113,9 +113,38 @@ def test_intraday_timestamps_with_offsets_convert_to_utc(tmp_path: Path) -> None
         "2026-05-01 10:30:00-04:00,2,2,2,2,2,10\n"
     )
 
-    frame = read_ohlcv_csv(path)
+    frame = read_ohlcv_csv(path, intraday=True)
 
     assert frame.index[0] == pd.Timestamp("2026-05-01 13:30", tz="UTC")
+
+
+def test_daily_bars_keep_their_exchange_calendar_date() -> None:
+    """Yahoo stamps daily bars at local midnight; UTC conversion would shift FX a day."""
+    from backtester.public_data import normalize_ohlcv
+
+    london = pd.DatetimeIndex(["2024-03-29", "2024-07-01"]).tz_localize("Europe/London")
+    new_york = pd.DatetimeIndex(["2024-03-29", "2024-07-01"]).tz_localize("America/New_York")
+    bars = {"Open": 1.0, "High": 1.0, "Low": 1.0, "Close": 1.0, "Volume": 0}
+
+    fx = normalize_ohlcv(pd.DataFrame(bars, index=london))
+    etf = normalize_ohlcv(pd.DataFrame(bars, index=new_york))
+
+    expected = pd.DatetimeIndex(["2024-03-29", "2024-07-01"], tz="UTC", name="date")
+    pd.testing.assert_index_equal(fx.index, expected)  # 2024-07-01 BST is 06-30 23:00 UTC
+    pd.testing.assert_index_equal(etf.index, expected)
+
+
+def test_daily_csv_with_mixed_dst_offsets_parses_per_row(tmp_path: Path) -> None:
+    path = tmp_path / "SPY.csv"
+    path.write_text(
+        "Date,Open,High,Low,Close,Adj Close,Volume\n"
+        "2024-03-08 00:00:00-05:00,1,1,1,1,1,10\n"
+        "2024-03-11 00:00:00-04:00,2,2,2,2,2,10\n"
+    )
+
+    frame = read_ohlcv_csv(path)
+
+    assert [ts.date().isoformat() for ts in frame.index] == ["2024-03-08", "2024-03-11"]
 
 
 def test_adjust_ohlc_applies_adj_close_factor_to_execution_prices() -> None:
@@ -262,6 +291,37 @@ def test_yfinance_cache_is_a_valid_offline_csv_directory(tmp_path: Path) -> None
     )
 
     pd.testing.assert_frame_equal(online["SPY"], offline["SPY"], check_freq=False)
+
+
+def test_cache_for_a_window_ending_today_expires(tmp_path: Path) -> None:
+    today = pd.Timestamp.now(tz="UTC").normalize()
+    start = (today - pd.Timedelta(days=90)).date().isoformat()
+    end = today.date().isoformat()
+    fake = FakeYahoo({"SPY": _yahoo_frame(start, 70)})
+
+    fresh = LocalDataConfig("yfinance", tmp_path, max_age_minutes=60)
+    load_local_ohlcv(["SPY"], start, end, "1d", fresh, downloader=fake)
+    load_local_ohlcv(["SPY"], start, end, "1d", fresh, downloader=fake)
+    assert len(fake.calls) == 1  # same scan: reuse
+
+    expired = LocalDataConfig("yfinance", tmp_path, max_age_minutes=0)
+    load_local_ohlcv(["SPY"], start, end, "1d", expired, downloader=fake)
+    assert len(fake.calls) == 2  # today's bar may have moved: download again
+
+
+def test_cache_without_current_format_marker_is_rebuilt(tmp_path: Path) -> None:
+    fake = FakeYahoo({"SPY": _yahoo_frame("2020-01-01", 300)})
+    config = LocalDataConfig("yfinance", tmp_path)
+    load_local_ohlcv(["SPY"], "2020-01-01", "2020-12-31", "1d", config, downloader=fake)
+    meta_path = tmp_path / "1d" / "SPY.meta.json"
+    meta = json.loads(meta_path.read_text())
+    assert meta["format"] == 2
+    meta.pop("format")
+    meta_path.write_text(json.dumps(meta))
+
+    load_local_ohlcv(["SPY"], "2020-01-01", "2020-12-31", "1d", config, downloader=fake)
+
+    assert len(fake.calls) == 2
 
 
 # ── CSV provider ──────────────────────────────────────────────────────

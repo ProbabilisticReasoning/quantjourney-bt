@@ -221,8 +221,10 @@ directory of CSV files:
 ```
 
 Each file needs a `Date` (or `Datetime`) column and `Open`, `High`, `Low`,
-`Close`, `Volume`; `Adj Close` is optional. Timestamps with UTC offsets are
-converted to UTC. A cache written by `--public-data` is itself a valid
+`Close`, `Volume`; `Adj Close` is optional. Daily bars keep their calendar
+date even when written with a UTC offset (Yahoo stamps them at local
+midnight); intraday timestamps are converted to UTC. A cache written by
+`--public-data` is itself a valid
 `--data-dir`, so you can download once and copy the folder to another machine.
 Files at the top level are only used for daily (`1d`) strategies, so an
 intraday strategy never silently runs on daily bars.
@@ -239,7 +241,8 @@ bt = MyStrategy(
 ```
 
 Environment equivalents: `QJ_LOCAL_DATA=yfinance|csv`, `QJ_DATA_DIR`,
-`QJ_DATA_REFRESH=1`, `QJ_DATA_ADJUST=0`. `QJ_LOCAL_DATA` overrides a
+`QJ_DATA_REFRESH=1`, `QJ_DATA_ADJUST=0`, `QJ_DATA_MAX_AGE` (minutes before a
+cache for a window ending today is refreshed; default 60). `QJ_LOCAL_DATA` overrides a
 strategy's `source=`, which is how the launcher switches existing examples.
 
 Limits of public data: Yahoo keeps only recent intraday history (about 7 days
@@ -248,6 +251,85 @@ examples need recent dates or your own CSV files. Yahoo's FX and continuous
 futures series are research proxies, as described for W23-W25 below. If some
 symbols are unavailable the run stops, unless the strategy sets
 `allow_partial_data=True`.
+
+## Scan for Current Signals
+
+A backtest says how a rule did. `--signals` and `--scan` say what each rule
+says **now**, on the latest bar of the data:
+
+```bash
+./strategy.sh example_weights_01_sma_daily --public-data --signals
+./strategy.sh --scan --public-data
+./strategy.sh --scan --public-data --match fx --fresh-bars 10
+```
+
+`--signals` runs the strategy through today (`--as-of today`) and prints a
+snapshot after the backtest, saved as `signals.json` in the strategy's report
+folder. Daily strategies keep their start date, so indicators keep their
+warm-up history; intraday strategies shift their whole window, because Yahoo
+only keeps recent intraday bars. Use `--as-of 2024-03-15` to see what the rules
+said on an earlier date.
+
+How to read a snapshot:
+
+| Column | Meaning |
+|---|---|
+| Action | `BUY`, `SELL`, `SHORT`, `COVER`, `REVERSE TO LONG/SHORT` for a change of stance; `ADD`/`TRIM` when the target weight moved at least 2 points and 20% within the fresh window; otherwise `HOLD` or `FLAT`. `●` marks a change within the fresh window (default 5 bars). Weights under 0.5% count as flat |
+| Status | `pending`: the rule wants a stance the portfolio does not hold yet, so its next rebalance trades it (held to target). `done`: the change already traded in the backtest. `deferred`: not traded for longer than the rule's normal wait (the fresh window for daily rules, one rebalance period for weekly/monthly/quarterly rules), so its own policy (drift band, cost gate, circuit breaker) is holding it back |
+| Since / Bars | When the rule's current stance began and how many bars ago |
+| Target | Weight the rule wants after the latest bar (weights mode) |
+| Prev | Weight before the latest change |
+| Held | Position in the backtest after the latest bar |
+| Signal / Last | The strategy's raw signal and the latest close |
+
+Targets computed on the latest bar are traded on the next bar, so
+`BUY · pending · Target 25% · Held 0%` is a trade the rule would place in the
+next session, and `SELL · pending · Target 0% · Held 24%` is an exit it would
+make. Rules with a calendar rebalance (weekly, monthly, quarterly) trade
+pending rows at their next rebalance date, so a pending row there can be up to
+one rebalance period old. Actions compare what the rule wants with what it holds: a
+rule that is short and now wants to be long shows `REVERSE TO LONG`, and a
+target that flipped and flipped back between two rebalances, without the
+holdings ever changing, is a `HOLD`.
+
+Orders-mode strategies show the held position, the working orders left for
+the next session (for example an OCO dip-limit / breakout-stop
+pair as `entry`, a protective stop as `exit`) and recent fills. Every snapshot
+also prints the rule's own backtest record (CAGR, Sharpe, maximum and current
+drawdown, last-year return), so a signal can be weighed against the evidence
+behind it.
+
+`--scan` runs every example except the walk-forward ones (which re-run the
+same rules over many folds), saves each snapshot and prints two tables:
+
+- **Signals and working entries**: entries, exits and reversals that are
+  pending or traded within the window, plus working entry orders (identical
+  orders merged), ranked by the rule's own Sharpe ratio, then by recency.
+  Re-sizes (`ADD`/`TRIM`) and deferred trades stay in each strategy's snapshot.
+  Strategies are labelled with their catalog codes (`W12`, `O16`).
+- **Consensus**: for each instrument, how many rules want to be long, short or
+  flat after the latest bar, with fresh entries and exits.
+
+Files land in `reports/_scan/<timestamp>/`: `opportunities.csv`,
+`consensus.csv`, `signals/*.json` and per-strategy `logs/`.
+
+In Python, call `bt.signal_snapshot()` after `await bt.run_strategy()`. The
+environment equivalents are `QJ_SIGNALS=1`, `QJ_PERIOD_END=today|YYYY-MM-DD`,
+`QJ_SIGNAL_FRESH_BARS`, `QJ_SIGNAL_MIN_CHANGE` and `QJ_SIGNALS_DIR`.
+
+Read signals with care:
+
+- They are the mechanical output of example rules under the stated
+  assumptions, not forecasts or investment advice. Many examples are
+  teaching strategies with modest risk-adjusted returns; check the backtest
+  record and reports before trusting a signal.
+- Run after the close. During market hours the latest daily bar is incomplete
+  and a signal can flip by the close; the snapshot says so when the latest bar
+  is from today. Cached data for a window ending today is refreshed after 60
+  minutes (`QJ_DATA_MAX_AGE`, in minutes) or with `--refresh-data`.
+- Consensus counts rules, not conviction. Several examples share universes and
+  logic (for example the SMA trend variants), so agreement between them is not
+  independent evidence.
 
 ## qj-bt Data Catalog
 
@@ -371,6 +453,13 @@ Run against public Yahoo Finance data without credentials (see
 
 ```bash
 ./strategy.sh example_weights_01_sma_daily --public-data
+```
+
+See what every example rule says today, ranked across strategies (see
+[Scan for Current Signals](#scan-for-current-signals)):
+
+```bash
+./strategy.sh --scan --public-data
 ```
 
 Run a real backtest after setting credentials:

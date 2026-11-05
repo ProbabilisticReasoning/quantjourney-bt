@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TextIO
 
@@ -154,6 +154,13 @@ def apply_run_options(args: argparse.Namespace) -> None:
         os.environ["QJ_DATA_REFRESH"] = "1"
     if args.raw_prices:
         os.environ["QJ_DATA_ADJUST"] = "0"
+    if args.as_of:
+        os.environ["QJ_PERIOD_END"] = args.as_of
+    if args.signals or args.scan:
+        os.environ["QJ_SIGNALS"] = "1"
+        os.environ.setdefault("QJ_PERIOD_END", "today")
+    if args.fresh_bars:
+        os.environ["QJ_SIGNAL_FRESH_BARS"] = str(args.fresh_bars)
     if args.quiet:
         os.environ.setdefault("QJ_QUIET", "1")
         os.environ.setdefault("QJ_LOG_LEVEL", "ERROR")
@@ -215,6 +222,10 @@ def run_strategy(
     print(f"Output: {os.environ.get('QJ_OUTPUT_DIR', './reports')}", file=destination)
     if args.no_reports:
         print("Reports: disabled", file=destination)
+    if os.environ.get("QJ_PERIOD_END"):
+        print(f"As of: {os.environ['QJ_PERIOD_END']}", file=destination)
+    if os.environ.get("QJ_SIGNALS") == "1":
+        print("Signals: latest-bar snapshot after the run", file=destination)
     print("", file=destination)
     destination.flush()
 
@@ -227,6 +238,75 @@ def run_strategy(
         check=False,
     )
     return completed.returncode
+
+
+def selected_examples(args: argparse.Namespace) -> list[Path]:
+    files = strategy_files(examples_only=True)
+    if args.match:
+        needle = args.match.lower()
+        files = [path for path in files if needle in path.stem.lower()]
+    return files
+
+
+def run_scan(args: argparse.Namespace) -> int:
+    """Run every example (except walk-forward) and rank the latest signals."""
+    if not credentials_are_ready(sample_data=uses_local_data(args), check_only=False):
+        return 1
+    args.no_reports = True
+    output_root = Path(args.output or os.environ.get("QJ_OUTPUT_DIR", "./reports"))
+    if not output_root.is_absolute():
+        output_root = ROOT / output_root
+    scan_dir = output_root / "_scan" / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    signals_dir = scan_dir / "signals"
+    logs_dir = scan_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    signals_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["QJ_SIGNALS_DIR"] = str(signals_dir)
+    os.environ.setdefault("QJ_QUIET", "1")
+    os.environ.setdefault("QJ_LOG_LEVEL", "ERROR")
+
+    # Walk-forward examples re-run the same rules over many folds; their latest
+    # signal is the underlying strategy's, so they are not scanned.
+    files = [path for path in selected_examples(args) if not path.stem.startswith("example_wf_")]
+    if not files:
+        print("Error: no example strategies match the selection.", file=sys.stderr)
+        return 1
+    print(f"Scanning {len(files)} strategies for their latest signals")
+    print(f"Scan folder: {scan_dir}\n")
+
+    failed: list[str] = []
+    for index, path in enumerate(files, start=1):
+        log_path = logs_dir / f"{path.stem}.log"
+        before = set(signals_dir.glob("*.json"))
+        print(f"[{index}/{len(files)}] {path.stem} ... ", end="", flush=True)
+        with log_path.open("w", encoding="utf-8") as log_file:
+            exit_code = run_strategy(path, args, output=log_file)
+        produced = set(signals_dir.glob("*.json")) - before
+        if exit_code == 0 and produced:
+            print("ok")
+        else:
+            reason = f"exit {exit_code}" if exit_code else "no snapshot"
+            print(f"failed ({reason}; {log_path})")
+            failed.append(path.stem)
+
+    from backtester.signals import load_snapshots, render_scan_summary, summarize_scan
+
+    snapshots = load_snapshots(signals_dir)
+    opportunities, consensus = summarize_scan(snapshots)
+    opportunities.to_csv(scan_dir / "opportunities.csv", index=False)
+    consensus.to_csv(scan_dir / "consensus.csv", index=False)
+    render_scan_summary(
+        opportunities,
+        consensus,
+        scanned=len(snapshots),
+        failed=failed,
+        as_of=[str(snap.get("as_of", "")) for snap in snapshots],
+        fresh_bars=int(snapshots[0]["fresh_bars"]) if snapshots else args.fresh_bars or 5,
+    )
+    print(f"\nOpportunities: {scan_dir / 'opportunities.csv'}")
+    print(f"Consensus:     {scan_dir / 'consensus.csv'}")
+    print(f"Snapshots:     {signals_dir}")
+    return 0 if not failed else 1
 
 
 def run_all(args: argparse.Namespace) -> int:
@@ -242,7 +322,7 @@ def run_all(args: argparse.Namespace) -> int:
     logs_dir.mkdir(parents=True, exist_ok=True)
     summary = batch_dir / "summary.tsv"
 
-    files = strategy_files(examples_only=True)
+    files = selected_examples(args)
     passed = 0
     failed = 0
     with summary.open("w", encoding="utf-8", newline="") as summary_file:
@@ -272,6 +352,16 @@ def run_all(args: argparse.Namespace) -> int:
     return 0 if failed == 0 else 1
 
 
+def valid_as_of(value: str) -> bool:
+    if value.strip().lower() == "today":
+        return True
+    try:
+        date.fromisoformat(value.strip())
+    except ValueError:
+        return False
+    return True
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run a QuantJourney Backtester strategy from this repository.",
@@ -280,11 +370,20 @@ def build_parser() -> argparse.ArgumentParser:
   strategy.py example_weights_01_sma_daily --sample-data
   strategy.py example_weights_01_sma_daily --public-data
   strategy.py example_weights_01_sma_daily --data-dir ./data/public
+  strategy.py example_weights_01_sma_daily --public-data --signals
+  strategy.py --scan --public-data
+  strategy.py --scan --public-data --match fx --fresh-bars 10
   strategy.py --all --output ./reports
   strategy.py --all --check""",
     )
     parser.add_argument("strategy", nargs="?", help="strategy filename without .py")
     parser.add_argument("--all", action="store_true", help="run every example_*.py strategy")
+    parser.add_argument(
+        "--scan",
+        action="store_true",
+        help="run every example (except walk-forward) as of today and rank the latest "
+        "signals across strategies",
+    )
     parser.add_argument("-l", "--list", action="store_true", help="list available strategies")
     parser.add_argument("--check", action="store_true", help="import without running a backtest")
     parser.add_argument("--sample-data", action="store_true", help="use bundled sample data")
@@ -307,6 +406,27 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="keep raw OHLC instead of dividend/split-adjusted prices",
     )
+    parser.add_argument(
+        "--signals",
+        action="store_true",
+        help="after the run, print and save the latest-bar signals (implies --as-of today)",
+    )
+    parser.add_argument(
+        "--as-of",
+        metavar="DATE",
+        help="extend the backtest to DATE (YYYY-MM-DD or 'today') to read current signals",
+    )
+    parser.add_argument(
+        "--fresh-bars",
+        type=int,
+        metavar="N",
+        help="count stance changes in the last N bars as fresh signals (default 5)",
+    )
+    parser.add_argument(
+        "--match",
+        metavar="TEXT",
+        help="with --all/--scan, only strategies whose name contains TEXT",
+    )
     parser.add_argument("-q", "--quiet", action="store_true", help="show only the final summary")
     parser.add_argument("--no-reports", action="store_true", help="skip report generation")
     parser.add_argument("-o", "--output", help="output root for reports")
@@ -322,15 +442,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    selected_modes = int(bool(args.strategy)) + int(args.all) + int(args.list)
+    selected_modes = int(bool(args.strategy)) + int(args.all) + int(args.list) + int(args.scan)
     if selected_modes != 1:
-        parser.error("choose exactly one strategy name, --all, or --list")
+        parser.error("choose exactly one strategy name, --all, --scan, or --list")
     if args.sample_data and (args.public_data or args.data_dir):
         parser.error("--sample-data cannot be combined with --public-data or --data-dir")
+    if args.as_of and not valid_as_of(args.as_of):
+        parser.error("--as-of must be YYYY-MM-DD or 'today'")
+    if args.fresh_bars is not None and args.fresh_bars < 1:
+        parser.error("--fresh-bars must be at least 1")
     if args.list:
         return list_strategies()
     if not runtime_is_ready():
         return 1
+    if args.scan:
+        return run_scan(args)
     if args.all:
         return run_all(args)
 
