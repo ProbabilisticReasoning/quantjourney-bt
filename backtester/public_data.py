@@ -352,7 +352,6 @@ def yfinance_download(
         interval=interval,
         auto_adjust=False,
         actions=False,
-        raise_errors=False,
     )
     return normalize_ohlcv(history, intraday=is_intraday(interval))
 

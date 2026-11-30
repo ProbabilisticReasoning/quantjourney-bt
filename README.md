@@ -331,6 +331,54 @@ Read signals with care:
   logic (for example the SMA trend variants), so agreement between them is not
   independent evidence.
 
+## Check Strategy Alpha
+
+Alpha is the return a strategy earns beyond what its exposure to a benchmark
+explains. `--alpha` estimates it after the run:
+
+```bash
+./strategy.sh example_weights_01_sma_daily --public-data --alpha
+./strategy.sh --all --public-data --alpha --no-reports --quiet
+```
+
+For each run, daily excess returns are regressed on benchmark excess returns,
+`r_strategy - rf = alpha + beta * (r_benchmark - rf)`, against two benchmarks:
+
+- **Market**: the strategy's `benchmark_symbol` (SPY for most examples).
+- **Universe**: an equal-weight, daily-rebalanced buy-and-hold of the
+  strategy's own instruments. Its alpha is what the rule's timing and selection
+  add over simply holding what it trades.
+
+| Column | Meaning |
+|---|---|
+| Alpha/yr | Annualized intercept |
+| t, p | Newey-West t-statistic and two-sided p-value |
+| Beta, R² | Benchmark exposure and fit |
+| IR | Information ratio of returns over the benchmark |
+| 1st half / 2nd half | Alpha in each half of the sample, to show whether it held up |
+
+The engine pays nothing on idle cash and charges nothing for leverage, so for
+alpha the cash held at the start of each day earns the 13-week T-bill rate
+(`^IRX`; `QJ_RF_RATE_ANNUAL` when unavailable, default 2%) and borrowed cash
+pays it. Without this, a rule that often sits in cash would show negative
+alpha from the simplification alone. A static 50% SPY / 50% cash portfolio
+measures an alpha of about 0 and a beta of about 0.47. Short borrow fees are
+not modelled.
+
+With `--all` or `--scan`, `--alpha` prints a league table ranked by t-statistic
+with Benjamini-Hochberg q-values, and saves `alpha.csv` plus one JSON report per
+strategy. Walk-forward examples are left out: they run one backtest per fold or
+parameter trial, and the best of many trials looks significant by
+construction. Testing dozens of strategies makes some look significant by luck:
+at p < 0.05 about 1 in 20 does with no skill at all, which is why the table
+reports how many survive a 10% false discovery rate. In Python, call
+`bt.alpha_report()` after `await bt.run_strategy()`.
+
+Read alpha with care: it is in-sample for example rules designed with
+hindsight; it is net only of the costs the strategy models (1 bp per trade by
+default in weight mode); and a single-benchmark regression counts known
+premia such as momentum or trend as alpha.
+
 ## qj-bt Data Catalog
 
 Open the optional keyboard-driven browser in an interactive terminal:

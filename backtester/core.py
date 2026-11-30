@@ -49,6 +49,7 @@ from backtester.portfolio._time import normalize_time_index_like
 from backtester.version import __version__ as BACKTESTER_VERSION
 
 if TYPE_CHECKING:
+    from backtester.alpha import AlphaReport
     from backtester.portfolio.instr_data import InstrumentData
     from backtester.portfolio.portf_data import PortfolioData
     from backtester.portfolio.weight_cost import WeightCostBreakdown
@@ -452,6 +453,7 @@ class Backtester(SDKClientMixin, ReportingMixin):
         # ── Provider ──
         self._source = source
         self._data_dir = data_dir
+        self._local_data_config: Any = None
         self._granularity = _normalize_granularity(granularity)
         self._persist = persist
         self._dedupe = dedupe
@@ -749,6 +751,8 @@ class Backtester(SDKClientMixin, ReportingMixin):
             config=local_config,
             initial_nav=100.0,
         )
+        # Kept so analysis (benchmarks, risk-free rate) reads the same source.
+        self._local_data_config = local_config
         self._api_response = payload
         summary = payload["summary"]
         provenance = payload["provenance"]
@@ -2450,6 +2454,8 @@ class Backtester(SDKClientMixin, ReportingMixin):
         logger.info(f"═══ Cloud Strategy {self.strategy_name} completed ═══")
         if _env_flag("QJ_SIGNALS", False):
             self._emit_signal_snapshot()
+        if _env_flag("QJ_ALPHA", False):
+            self._emit_alpha_report()
 
     # ─────────────────────────────────────────────────────────────────
     # Current signals — what the rule says on the latest bar
@@ -2491,3 +2497,37 @@ class Backtester(SDKClientMixin, ReportingMixin):
             path = Path(self._reports_directory) / self.strategy_name / "signals.json"
         saved = snapshot.write_json(path)
         logger.info(f"[Signals] Snapshot saved to {saved}")
+
+    def alpha_report(self) -> "AlphaReport":
+        """Alpha of this run against its benchmark and its own universe.
+
+        Call after ``run_strategy()``. See :mod:`backtester.alpha` for the
+        regression, the risk-free rate and the cash accounting.
+        """
+        from backtester.alpha import build_alpha_report
+
+        return build_alpha_report(self)
+
+    def _emit_alpha_report(self) -> None:
+        """Print the alpha report and save it as JSON (``QJ_ALPHA=1``)."""
+        from pathlib import Path
+
+        from backtester.alpha import alpha_filename, render_alpha_report
+
+        if self.portfolio_data is None:
+            return
+        try:
+            report = self.alpha_report()
+        except Exception as exc:
+            logger.warning(f"[Alpha] Report skipped for {self.strategy_name}: {exc}")
+            if self._strict_reporting:
+                raise
+            return
+        render_alpha_report(report)
+        alpha_dir = os.environ.get("QJ_ALPHA_DIR", "").strip()
+        if alpha_dir:
+            path = Path(alpha_dir) / alpha_filename(self.strategy_name)
+        else:
+            path = Path(self._reports_directory) / self.strategy_name / "alpha.json"
+        saved = report.write_json(path)
+        logger.info(f"[Alpha] Report saved to {saved}")

@@ -161,6 +161,8 @@ def apply_run_options(args: argparse.Namespace) -> None:
         os.environ.setdefault("QJ_PERIOD_END", "today")
     if args.fresh_bars:
         os.environ["QJ_SIGNAL_FRESH_BARS"] = str(args.fresh_bars)
+    if args.alpha:
+        os.environ["QJ_ALPHA"] = "1"
     if args.quiet:
         os.environ.setdefault("QJ_QUIET", "1")
         os.environ.setdefault("QJ_LOG_LEVEL", "ERROR")
@@ -185,6 +187,10 @@ def backtester_version() -> str:
         return __version__
     except Exception:
         return "unknown"
+
+
+def is_walk_forward(path: Path) -> bool:
+    return path.stem.startswith("example_wf_")
 
 
 def run_strategy(
@@ -226,18 +232,41 @@ def run_strategy(
         print(f"As of: {os.environ['QJ_PERIOD_END']}", file=destination)
     if os.environ.get("QJ_SIGNALS") == "1":
         print("Signals: latest-bar snapshot after the run", file=destination)
+    if os.environ.get("QJ_ALPHA") == "1":
+        print("Alpha: regression on benchmark and own universe after the run", file=destination)
     print("", file=destination)
     destination.flush()
 
+    env = os.environ.copy()
+    if is_walk_forward(path) and (env.get("QJ_ALPHA") == "1" or env.get("QJ_SIGNALS") == "1"):
+        # Walk-forward examples run one backtest per fold or parameter trial;
+        # per-run alpha or signals would report every trial as a strategy.
+        env.pop("QJ_ALPHA", None)
+        env.pop("QJ_SIGNALS", None)
+        print(
+            "Note: alpha and signals are skipped for walk-forward examples, which run "
+            "parameter-search trials; use the base strategy instead.",
+            file=destination,
+        )
     completed = subprocess.run(
         [sys.executable, "-m", "backtester.cli.strategy_runner", str(path)],
         cwd=ROOT,
-        env=os.environ.copy(),
+        env=env,
         stdout=output,
         stderr=subprocess.STDOUT if output is not None else None,
         check=False,
     )
     return completed.returncode
+
+
+def report_alpha(folder: Path, failed: list[str]) -> None:
+    """Print the alpha league table for a batch and save it as alpha.csv."""
+    from backtester.alpha import load_alpha_reports, render_alpha_table, summarize_alpha
+
+    table = summarize_alpha(load_alpha_reports(folder / "alpha"))
+    table.to_csv(folder / "alpha.csv", index=False)
+    render_alpha_table(table, failed=failed)
+    print(f"Alpha table:   {folder / 'alpha.csv'}")
 
 
 def selected_examples(args: argparse.Namespace) -> list[Path]:
@@ -262,12 +291,14 @@ def run_scan(args: argparse.Namespace) -> int:
     logs_dir.mkdir(parents=True, exist_ok=True)
     signals_dir.mkdir(parents=True, exist_ok=True)
     os.environ["QJ_SIGNALS_DIR"] = str(signals_dir)
+    if args.alpha:
+        os.environ["QJ_ALPHA_DIR"] = str(scan_dir / "alpha")
     os.environ.setdefault("QJ_QUIET", "1")
     os.environ.setdefault("QJ_LOG_LEVEL", "ERROR")
 
     # Walk-forward examples re-run the same rules over many folds; their latest
     # signal is the underlying strategy's, so they are not scanned.
-    files = [path for path in selected_examples(args) if not path.stem.startswith("example_wf_")]
+    files = [path for path in selected_examples(args) if not is_walk_forward(path)]
     if not files:
         print("Error: no example strategies match the selection.", file=sys.stderr)
         return 1
@@ -306,6 +337,8 @@ def run_scan(args: argparse.Namespace) -> int:
     print(f"\nOpportunities: {scan_dir / 'opportunities.csv'}")
     print(f"Consensus:     {scan_dir / 'consensus.csv'}")
     print(f"Snapshots:     {signals_dir}")
+    if args.alpha:
+        report_alpha(scan_dir, failed)
     return 0 if not failed else 1
 
 
@@ -321,6 +354,8 @@ def run_all(args: argparse.Namespace) -> int:
     logs_dir = batch_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     summary = batch_dir / "summary.tsv"
+    if args.alpha:
+        os.environ["QJ_ALPHA_DIR"] = str(batch_dir / "alpha")
 
     files = selected_examples(args)
     passed = 0
@@ -349,6 +384,16 @@ def run_all(args: argparse.Namespace) -> int:
 
     print(f"\nBatch complete: total={len(files)} passed={passed} failed={failed}")
     print(f"Summary: {summary}")
+    if args.alpha and not args.check:
+        failed_names = [
+            line.split("\t")[0]
+            for line in summary.read_text(encoding="utf-8").splitlines()[1:]
+            if "\tfailed\t" in line
+        ]
+        skipped = sum(1 for path in files if is_walk_forward(path))
+        if skipped:
+            print(f"Walk-forward examples ({skipped}) are not part of the alpha table.")
+        report_alpha(batch_dir, failed_names)
     return 0 if failed == 0 else 1
 
 
@@ -373,6 +418,8 @@ def build_parser() -> argparse.ArgumentParser:
   strategy.py example_weights_01_sma_daily --public-data --signals
   strategy.py --scan --public-data
   strategy.py --scan --public-data --match fx --fresh-bars 10
+  strategy.py example_weights_01_sma_daily --public-data --alpha
+  strategy.py --all --public-data --alpha --no-reports --quiet
   strategy.py --all --output ./reports
   strategy.py --all --check""",
     )
@@ -426,6 +473,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--match",
         metavar="TEXT",
         help="with --all/--scan, only strategies whose name contains TEXT",
+    )
+    parser.add_argument(
+        "--alpha",
+        action="store_true",
+        help="after the run, estimate alpha vs the benchmark and the strategy's own universe "
+        "(with --all/--scan: a ranked table with false-discovery-rate q-values)",
     )
     parser.add_argument("-q", "--quiet", action="store_true", help="show only the final summary")
     parser.add_argument("--no-reports", action="store_true", help="skip report generation")

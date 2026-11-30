@@ -72,6 +72,13 @@ examples (see [Scan for Current Signals](README.md#scan-for-current-signals)):
 .\strategy.bat --scan --public-data
 ```
 
+Estimate each strategy's alpha against its benchmark and its own universe (see
+[Check Strategy Alpha](README.md#check-strategy-alpha)):
+
+```powershell
+.\strategy.bat --all --public-data --alpha --no-reports --quiet
+```
+
 ## Use real market data
 
 Create `.env` in the repository root. It is ignored by Git:
